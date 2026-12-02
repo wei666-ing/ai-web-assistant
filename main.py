@@ -1,3 +1,4 @@
+import asyncio
 import io
 import os
 import re
@@ -18,8 +19,8 @@ from fastapi.security import HTTPBearer, HTTPAuthorizationCredentials
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 from pypdf import PdfReader
-
-from ai_client import ask_deepseek, ask_deepseek_stream
+from openai import AsyncOpenAI
+from ai_client import ask_deepseek_async, ask_deepseek_stream_async
 
 load_dotenv()
 
@@ -34,6 +35,12 @@ ALGORITHM = "HS256"
 TOKEN_EXPIRE_HOURS = 24
 
 bailian_key = os.getenv("BAILIAN_API_KEY")
+
+# 百炼的异步客户端（OpenAI 兼容接口），用来替代原来手写的 requests 调用
+bclient = AsyncOpenAI(
+    api_key=bailian_key,
+    base_url="https://dashscope.aliyuncs.com/compatible-mode/v1",
+)
 
 # 用于解析 Token 的依赖
 # auto_error=False：没带 Token 时不让 FastAPI 直接抛 403，交给我们自己返回 401，
@@ -208,26 +215,31 @@ def save_message(role: str, content: str, user_id: int = Depends(get_current_use
 
 
 # ================= RAG（知识库）相关 =================
-def get_embedding(text):
-    """把文字发给百炼，拿回向量"""
-    url = "https://dashscope.aliyuncs.com/compatible-mode/v1/embeddings"
-    headers = {"Authorization": f"Bearer {bailian_key}", "Content-Type": "application/json"}
-    data = {"model": "text-embedding-v3", "input": text}
-    resp = requests.post(url, headers=headers, json=data)
-    return resp.json()["data"][0]["embedding"]
+async def get_embedding(text):
+    """把文字发给百炼，拿回向量（异步版，复用 openai SDK）"""
+    resp = await bclient.embeddings.create(
+        model="text-embedding-v3",
+        input=text,
+    )
+    return resp.data[0].embedding
 
 
 @app.post("/chat/rag")
-def chat_rag(request: ChatRequest, user_id: int = Depends(get_current_user)):
+async def chat_rag(request: ChatRequest, user_id: int = Depends(get_current_user)):
     """RAG 问答接口（非流式，一次性返回），必须登录"""
     # 1. 获取用户最后一句提问
     question = request.messages[-1]["content"]
 
     # 2. 检索本地知识库
-    q_vector = get_embedding(question)
-    client = chromadb.PersistentClient(path=os.path.join(BASE_DIR, "chroma_db"))
-    collection = client.get_or_create_collection(name="my_knowledge")
-    results = collection.query(query_embeddings=[q_vector], n_results=1)
+    q_vector = await get_embedding(question)
+
+    # ChromaDB 是同步库，扔到线程池里跑，避免阻塞事件循环
+    def _search():
+        client = chromadb.PersistentClient(path=os.path.join(BASE_DIR, "chroma_db"))
+        collection = client.get_or_create_collection(name="my_knowledge")
+        return collection.query(query_embeddings=[q_vector], n_results=1)
+
+    results = await asyncio.to_thread(_search)
 
     # 把找出来的资料拼接成一段文字
     context = "\n".join(results["documents"][0])
@@ -241,15 +253,15 @@ def chat_rag(request: ChatRequest, user_id: int = Depends(get_current_user)):
 用户问题：{question}"""
 
     # 4. 调用 DeepSeek
-    reply = ask_deepseek([{"role": "user", "content": prompt}])
+    reply = await ask_deepseek_async([{"role": "user", "content": prompt}])
 
     return {"reply": reply}
 
 
 # ================= 原有接口 =================
 @app.post("/chat/stream")
-def chat_stream(request: ChatRequest, user_id: int = Depends(get_current_user)):
-    return StreamingResponse(ask_deepseek_stream(request.messages), media_type="text/event-stream")
+async def chat_stream(request: ChatRequest, user_id: int = Depends(get_current_user)):
+    return StreamingResponse(ask_deepseek_stream_async(request.messages), media_type="text/event-stream")
 
 
 @app.get("/")
