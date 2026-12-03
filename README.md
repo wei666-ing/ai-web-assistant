@@ -106,3 +106,14 @@ FastAPI 的 Swagger UI 默认从 jsdelivr CDN 加载 JS/CSS，国内网络经常
 
 ### 页面提示“登录已过期，请重新登录”
 Token 有效期为 24 小时，或服务端更换过 `JWT_SECRET_KEY`。重新登录一次即可，历史记录仍按账号保存在 `chat_history.db` 中。
+
+
+## 🧪 回归验证脚本
+
+启动服务后，另开终端运行（脚本只依赖运行中的 HTTP 服务，不读项目文件）：
+
+| 脚本 | 验证内容 |
+|---|---|
+| `python scripts/check_api.py` | 注册 / 登录 / 鉴权 / 存消息 / 查历史 |
+| `python scripts/check_stream.py` | 流式是否真流式（首字延迟 + 分片到达时间） |
+| `python scripts/check_upload.py <文件>` | 上传解析 + 批量向量化耗时 |

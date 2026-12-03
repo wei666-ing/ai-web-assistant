@@ -223,6 +223,16 @@ async def get_embedding(text):
     )
     return resp.data[0].embedding
 
+async def get_embeddings(texts):
+    """批量向量化：一次请求拿回多条向量"""
+    resp = await bclient.embeddings.create(
+        model="text-embedding-v3",
+        input=texts,                      # 注意：从字符串变成一个列表
+    )
+    # 按 index 排序，保证向量和文本的顺序一一对应
+    data = sorted(resp.data, key=lambda d: d.index)
+    return [d.embedding for d in data]
+
 
 @app.post("/chat/rag")
 async def chat_rag(request: ChatRequest, user_id: int = Depends(get_current_user)):
@@ -273,53 +283,51 @@ def read_root():
 async def upload_file(user_id: int = Depends(get_current_user), file: UploadFile = File(...)):
     """上传知识库文件，必须登录"""
     try:
-        # 1. 读取上传的文件内容
         content = await file.read()
-        text = ""
 
-        # 2. 解析文本：判断是 PDF 还是 TXT
-        if file.filename.endswith(".pdf"):
-            # 如果是 PDF，用 pypdf 提取文字
-            reader = PdfReader(io.BytesIO(content))
-            for page in reader.pages:
-                text += page.extract_text() + "\n"
-        else:
-            # 如果是 TXT，直接解码
-            text = content.decode("utf-8")
+        # 1. 解析 PDF/TXT —— pypdf 是 CPU 活，扔线程池
+        def _parse():
+            if file.filename.endswith(".pdf"):
+                reader = PdfReader(io.BytesIO(content))
+                return "\n".join((page.extract_text() or "") for page in reader.pages)
+            return content.decode("utf-8")
+
+        text = await asyncio.to_thread(_parse)
 
         if not text.strip():
             return {"success": False, "error": "文件内容为空或无法解析"}
 
-        # 3. 将文本按句号切分成小块
-        chunks = [chunk.strip() for chunk in text.split("。") if chunk.strip()]
+        # 2. 切分
+        chunks = [c.strip() for c in text.split("。") if c.strip()]
 
-        # 4. 向量化并存入 ChromaDB
-        client = chromadb.PersistentClient(path=os.path.join(BASE_DIR, "chroma_db"))
-        collection = client.get_or_create_collection(name="my_knowledge")
+        # 3. 分批向量化（百炼单次最多 10 条，稳妥起见按 10 切）
+        BATCH_SIZE = 10
+        vectors = []
+        for i in range(0, len(chunks), BATCH_SIZE):
+            batch = chunks[i:i + BATCH_SIZE]
+            vectors.extend(await get_embeddings(batch))
 
-        # 为了让每次上传的 ID 不重复，用文件名+时间戳
-        base_id = f"{file.filename}_{int(time.time())}"
+        # 4. 一次性写进 ChromaDB（同步库，扔线程池）
+        ids = [f"{file.filename}_{int(time.time())}_{i}" for i in range(len(chunks))]
 
-        for i, chunk in enumerate(chunks):
-            # 调用咱们在 main.py 里写好的 get_embedding 函数
-            vector = get_embedding(chunk)
-            if vector:
-                collection.add(
-                    ids=[f"{base_id}_{i}"],
-                    documents=[chunk],
-                    embeddings=[vector]
-                )
+        def _add():
+            client = chromadb.PersistentClient(path=os.path.join(BASE_DIR, "chroma_db"))
+            collection = client.get_or_create_collection(name="my_knowledge")
+            collection.add(ids=ids, documents=chunks, embeddings=vectors)
+
+        await asyncio.to_thread(_add)
 
         return {"success": True, "message": f"成功解析并收录 {len(chunks)} 条文本片段"}
 
     except Exception as e:
-        print("解析文件出错:", e)
+        import traceback
+        traceback.print_exc()          # ← 关键：终端里要有完整堆栈
         return {"success": False, "error": str(e)}
-
-
 # ================= 直接运行入口 =================
 # 不加这一段，在 PyCharm / VS Code 里点“运行 main.py”只会加载一遍代码就静默退出，
 # 看起来就是“运行不了”。加上以后 `python main.py` 也能直接把服务起起来。
+
+
 if __name__ == "__main__":
     import uvicorn
 

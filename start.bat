@@ -1,25 +1,48 @@
 @echo off
+setlocal
 cd /d "%~dp0"
 
-rem Prefer the Python 3.11 that already has all dependencies installed.
-set "PYEXE=C:\Users\wei\AppData\Local\Programs\Python\Python311\python.exe"
-if not exist "%PYEXE%" set "PYEXE=python"
+title AI Assistant - dev server
 
-"%PYEXE%" -c "import fastapi, uvicorn, bcrypt, chromadb" >nul 2>nul
-if errorlevel 1 goto envfail
+rem ---- 1. 找一个装了依赖的 Python 解释器 ----
+set "PYEXE="
+if exist "C:\Users\wei\AppData\Local\Programs\Python\Python311\python.exe" (
+    set "PYEXE=C:\Users\wei\AppData\Local\Programs\Python\Python311\python.exe"
+)
+if not defined PYEXE (
+    where py >nul 2>nul && set "PYEXE=py -3"
+)
+if not defined PYEXE (
+    set "PYEXE=python"
+)
 
-echo Starting AI assistant at http://127.0.0.1:8000
-"%PYEXE%" -m uvicorn main:app --reload
-if errorlevel 1 pause
-exit /b 0
+%PYEXE% -c "import fastapi, uvicorn, openai, sqlalchemy" >nul 2>nul
+if errorlevel 1 goto install
+goto run
 
-:envfail
+rem ---- 2. 依赖不全时，直接用依赖清单装一遍 ----
+:install
+echo [INFO] Dependencies missing, installing from requirements.txt ...
 echo.
-echo [ERROR] Missing dependencies for: %PYEXE%
-echo Use this interpreter instead:
-echo     C:\Users\wei\AppData\Local\Programs\Python\Python311\python.exe
-echo Or install deps for the current one:
-echo     python -m pip install -r requirements.txt
+%PYEXE% -m pip install -r requirements.txt -i https://pypi.tuna.tsinghua.edu.cn/simple
+if errorlevel 1 goto fail
 echo.
+
+rem ---- 3. 启动服务 ----
+:run
+echo.
+echo   AI Assistant  -^>  http://127.0.0.1:8000
+echo   Press Ctrl+C to stop
+echo.
+%PYEXE% -m uvicorn main:app --reload
+set "CODE=%ERRORLEVEL%"
+echo.
+echo [INFO] Server stopped (exit code %CODE%).
+pause
+exit /b %CODE%
+
+:fail
+echo.
+echo [ERROR] pip install failed. Check your network / proxy and try again.
 pause
 exit /b 1
